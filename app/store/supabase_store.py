@@ -160,7 +160,8 @@ class SupabaseStore:
 
     # 결제 주문 (테이블은 supabase/migrations/0003_orders.sql)
     def _order(self, row):
-        return {**row, "approved_at": parse_time(row.get("approved_at")), "created_at": parse_time(row["created_at"])}
+        return {**row, "approved_at": parse_time(row.get("approved_at")), "created_at": parse_time(row["created_at"]),
+                "refunded_at": parse_time(row.get("refunded_at"))}
 
     def add_order(self, uid, order_id, product_id, amount, credits):
         return self._order(self._insert("orders", {"user_id": uid, "order_id": order_id, "product_id": product_id,
@@ -174,6 +175,31 @@ class SupabaseStore:
         """status 가 pending 인 행만 바꾸는 조건부 업데이트. 바꿨으면 True. 완료·실패한 주문은 그대로 둔다."""
         values = {"status": status, "payment_key": payment_key, "approved_at": iso(approved_at) if approved_at else None}
         rows = self._update("orders", values, user_id=f"eq.{uid}", order_id=f"eq.{order_id}", status="eq.pending")
+        return bool(rows)
+
+    def attach_payment_key(self, uid, order_id, payment_key):
+        """승인 API를 부르기 직전에 대기 주문에 paymentKey 를 적어 둔다(대사 작업이 조회할 수 있게)."""
+        self._update("orders", {"payment_key": payment_key}, user_id=f"eq.{uid}", order_id=f"eq.{order_id}", status="eq.pending")
+
+    def stale_pending_orders(self, before):
+        """대사 작업용: before 보다 먼저 만든 대기 주문(모든 사용자). 각 주문의 user_id 로 다시 바꾼다."""
+        rows = self._get("orders", status="eq.pending", created_at=f"lt.{iso(before)}", order="id.asc")
+        return [self._order(r) for r in rows]
+
+    def ledger_rows(self, uid):
+        """환불 계산용: 이 사용자의 원장 전체(오래된 순)."""
+        rows = self._get("credit_ledger", user_id=f"eq.{uid}", select="delta,ref,created_at", order="id.asc")
+        return [{**r, "created_at": parse_time(r["created_at"])} for r in rows]
+
+    def paid_orders(self, uid):
+        """결제가 끝난(완료·환불) 주문, 승인 시각 순. 환불 상태는 supabase/migrations/0004_refunds.sql"""
+        rows = self._get("orders", user_id=f"eq.{uid}", status="in.(paid,refunded)", order="approved_at.asc")
+        return [self._order(r) for r in rows]
+
+    def mark_refunded(self, uid, order_id, refund_amount, refunded_at):
+        """status 가 paid 인 행만 바꾸는 조건부 업데이트. 바꿨으면 True."""
+        rows = self._update("orders", {"status": "refunded", "refund_amount": refund_amount, "refunded_at": iso(refunded_at)},
+                            user_id=f"eq.{uid}", order_id=f"eq.{order_id}", status="eq.paid")
         return bool(rows)
 
     def delete_all(self, uid):

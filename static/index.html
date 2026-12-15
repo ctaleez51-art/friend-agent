@@ -190,6 +190,10 @@ textarea.input{min-height:80px;resize:vertical}
 .fine{color:var(--ink-3);font-size:12.5px;margin:10px 0 0;line-height:1.6}
 .fine.warn{color:var(--warn)}
 .modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}
+.orders h4{margin:16px 0 6px;font-size:14px}
+.ord{display:flex;align-items:center;gap:10px;border-top:1px solid var(--line);padding:10px 2px;font-size:13.5px}
+.ord .u{color:var(--ink-3);font-size:12.5px}
+.ord .btn{margin-left:auto;white-space:nowrap}
 
 .sheet-close{display:none}
 .scrim{display:none}
@@ -322,7 +326,10 @@ textarea.input{min-height:80px;resize:vertical}
       <div class="bal" id="creditBal"></div>
       <p class="rule">메시지 1개를 보낼 때마다 크레딧 1개가 빠져요. 다 쓰면 충전해야 계속 이야기할 수 있어요.</p>
       <div id="productList"></div>
-      <p class="fine" id="buyNote">고른 묶음의 금액이 결제되고, 결제가 승인되면 크레딧이 바로 들어와요. 환불 기준은 준비 중이에요.</p>
+      <p class="fine" id="buyNote">고른 묶음의 금액이 결제되고, 결제가 승인되면 크레딧이 바로 들어와요.<br>
+        환불: 무료 크레딧을 먼저 쓰고, 산 크레딧은 먼저 산 것부터 써요. 결제 후 7일 안에 그 묶음을 하나도 안 썼으면 전액 환불해요.
+        일부를 썼거나 7일이 지났으면 남은 크레딧만큼의 금액에서 10%를 빼고 돌려드려요. 무료 크레딧은 환불하지 않아요.</p>
+      <div class="orders" id="orderList" hidden></div>
       <p class="fine warn" id="guestWarn" hidden>게스트로 사용 중이에요. 브라우저 데이터를 지우면 산 크레딧에 다시 접근할 수 없어요.</p>
     </div>
     <div id="creditPay" hidden>
@@ -582,7 +589,42 @@ async function openCredits(alertText = "") {
   $("#productList").innerHTML = products.map(p => `<button class="prod" data-id="${esc(p.id)}">
       <span><b>${esc(p.name)}</b><br><span class="u">크레딧 1개 ${esc(p.unit_price)}원</span></span>
       <span class="p">${p.amount.toLocaleString()}원</span></button>`).join("");
+  await renderOrders();
 }
+
+// 내 결제 내역과 환불. 남은 크레딧과 환불 금액은 서버가 계산한 값을 그대로 보여 준다
+async function renderOrders() {
+  const orders = await api("/api/orders");
+  $("#orderList").hidden = !orders.length;
+  $("#orderList").innerHTML = `<h4>결제 내역</h4>` + orders.map(o => {
+    const q = o.quote, day = o.approved_at ? new Date(o.approved_at).toLocaleDateString("ko-KR") : "";
+    const state = o.status === "refunded" ? `환불함 ${(o.refund_amount ?? 0).toLocaleString()}원`
+      : q.refundable ? `남은 크레딧 ${q.remaining}개` : q.reason;
+    const btn = q.refundable ? `<button class="btn" data-refund="${esc(o.order_id)}" data-amount="${q.amount}" data-fee="${q.fee}">${q.amount.toLocaleString()}원 환불</button>` : "";
+    return `<div class="ord"><span><b>${esc(o.order_name)}</b> · ${o.amount.toLocaleString()}원 <span class="u">${esc(day)}</span><br><span class="u">${esc(state)}</span></span>${btn}</div>`;
+  }).join("");
+}
+
+$("#orderList").addEventListener("click", async e => {
+  const b = e.target.closest("[data-refund]");
+  if (!b) return;
+  const amount = Number(b.dataset.amount), fee = Number(b.dataset.fee);
+  const msg = `${amount.toLocaleString()}원을 환불할까요?` + (fee ? ` (수수료 ${fee.toLocaleString()}원 제외)` : " (전액)") + "\n이 묶음에서 남은 크레딧은 사라져요.";
+  if (!confirm(msg)) return;
+  b.disabled = true;
+  try {
+    const r = await api(`/api/orders/${encodeURIComponent(b.dataset.refund)}/refund`, {method: "POST"});
+    $("#creditAlert").hidden = false;
+    $("#creditAlert").textContent = r.already ? "이미 환불한 주문이에요." : `${r.refund_amount.toLocaleString()}원을 환불했어요.`;
+    $("#creditBal").textContent = `남은 크레딧 ${r.balance}개`;
+    refreshCredits();
+    await renderOrders();
+  } catch (err) {
+    console.error(err);
+    $("#creditAlert").hidden = false; $("#creditAlert").textContent = "환불하지 못했어요. 잠시 뒤 다시 해 주세요.";
+    b.disabled = false;
+  }
+});
 
 function closeCredits() { $("#creditModal").hidden = true; $("#payment-method").innerHTML = ""; $("#agreement").innerHTML = ""; }
 

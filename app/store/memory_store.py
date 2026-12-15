@@ -145,7 +145,8 @@ class MemoryStore:
     def add_order(self, uid, order_id, product_id, amount, credits):
         with self.lock:
             o = {"order_id": order_id, "user_id": uid, "product_id": product_id, "amount": amount, "credits": credits,
-                 "status": "pending", "payment_key": None, "approved_at": None, "created_at": utcnow()}
+                 "status": "pending", "payment_key": None, "approved_at": None, "created_at": utcnow(),
+                 "refund_amount": None, "refunded_at": None}
             self.orders[order_id] = o
         return dict(o)
 
@@ -160,6 +161,35 @@ class MemoryStore:
             if not o or o["user_id"] != uid or o["status"] != "pending":
                 return False
             o.update(status=status, payment_key=payment_key, approved_at=approved_at)
+        return True
+
+    def attach_payment_key(self, uid, order_id, payment_key):
+        """승인 API를 부르기 직전에 대기 주문에 paymentKey 를 적어 둔다(대사 작업이 조회할 수 있게)."""
+        with self.lock:
+            o = self.orders.get(order_id)
+            if o and o["user_id"] == uid and o["status"] == "pending":
+                o["payment_key"] = payment_key
+
+    def stale_pending_orders(self, before):
+        """대사 작업용: before 보다 먼저 만든 대기 주문(모든 사용자). 각 주문의 user_id 로 다시 바꾼다."""
+        return [dict(o) for o in self.orders.values() if o["status"] == "pending" and o["created_at"] < before]
+
+    def ledger_rows(self, uid):
+        """환불 계산용: 이 사용자의 원장 전체(오래된 순)."""
+        return [{"delta": r["delta"], "ref": r["ref"], "created_at": r["created_at"]} for r in self.ledger if r["user_id"] == uid]
+
+    def paid_orders(self, uid):
+        """결제가 끝난(완료·환불) 주문, 승인 시각 순."""
+        rows = [dict(o) for o in self.orders.values() if o["user_id"] == uid and o["status"] in ("paid", "refunded")]
+        return sorted(rows, key=lambda o: o["approved_at"])
+
+    def mark_refunded(self, uid, order_id, refund_amount, refunded_at):
+        """완료(paid) 주문만 환불됨으로 바꾼다. 바꿨으면 True."""
+        with self.lock:
+            o = self.orders.get(order_id)
+            if not o or o["user_id"] != uid or o["status"] != "paid":
+                return False
+            o.update(status="refunded", refund_amount=refund_amount, refunded_at=refunded_at)
         return True
 
     def delete_all(self, uid):
