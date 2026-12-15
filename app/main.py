@@ -196,6 +196,7 @@ def confirm_payment(req: ConfirmRequest, user: User = Depends(current_user)):
         return JSONResponse({"error": "order_not_found", "message": "주문을 찾을 수 없어요."}, status_code=404)
     # 이미 완료된 주문: 승인 API를 다시 부르지 않는다. 원장 +줄은 참조가 유일해서 빠졌을 때만 채워진다
     if order["status"] == "paid":
+        log("INFO", "이미 완료된 주문, 승인 API 다시 부르지 않음", order_id=order["order_id"])
         store.add_credit(user.id, order["credits"], "결제 충전", f"order:{order['order_id']}")
         return {"ok": True, "already": True, "order": _order_view(order), "balance": store.credit_balance(user.id)}
     # ② 대기 상태인지
@@ -207,13 +208,18 @@ def confirm_payment(req: ConfirmRequest, user: User = Depends(current_user)):
         return JSONResponse({"error": "amount_mismatch", "message": "결제 금액이 주문과 달라 승인하지 않았어요."},
                             status_code=400)
 
+    # 같은 주문의 승인 요청에는 몇 번을 다시 보내도 같은 멱등키가 간다(주문번호가 추측할 수 없는 무작위 값)
+    idempotency_key = f"confirm-{order['order_id']}"
+    # 승인 API를 부르기 직전에 paymentKey 를 적어 둔다. 승인 뒤 기록이 실패해도 대사 작업이 토스에 조회해 바로잡는다
+    store.attach_payment_key(user.id, order["order_id"], req.paymentKey)
+    log("INFO", "결제 승인 요청", order_id=order["order_id"], idempotency_key=idempotency_key)
     try:
         # 승인 금액도 받은 값이 아니라 저장해 둔 주문 금액을 쓴다
         paid = payments.confirm(settings.toss_secret_key, req.paymentKey, order["order_id"], order["amount"],
-                                idempotency_key=f"confirm-{order['order_id']}")
+                                idempotency_key=idempotency_key)
     except payments.TossError as error:
-        # 승인 실패는 주문을 바로 실패로 바꾸지 않는다(이미 승인된 결제일 수도 있다). 중복 처리는 7번 스텝에서 보강
-        log("WARNING", "결제 승인 실패", code=error.code, status=error.status)
+        # 승인 실패는 주문을 바로 실패로 바꾸지 않는다(이미 승인된 결제일 수도 있다). 다시 요청하면 같은 멱등키로 첫 응답을 받는다
+        log("WARNING", "결제 승인 실패", order_id=order["order_id"], idempotency_key=idempotency_key, code=error.code, status=error.status)
         return JSONResponse({"error": "confirm_failed", "code": error.code, "message": error.message}, status_code=502)
 
     approved_at = datetime.fromisoformat(paid["approvedAt"]) if paid.get("approvedAt") else datetime.now(timezone.utc)
@@ -229,6 +235,58 @@ def fail_order(order_id: str, user: User = Depends(current_user)):
     """실패 페이지가 부른다. 내 주문이 대기 상태일 때만 실패로 바꾸고, 완료된 주문은 그대로 둔다."""
     changed = store.finish_order(user.id, order_id, "failed")
     return {"ok": True, "changed": changed}
+
+
+def _refund_list(uid):
+    """내 결제 내역(완료·환불)과 주문마다의 환불 예상."""
+    orders = store.paid_orders(uid)
+    left = payments.remaining_by_order(store.ledger_rows(uid), orders)
+    now = datetime.now(timezone.utc)
+    return [(o, payments.refund_quote(o, left.get(o["order_id"], 0), now)) for o in orders]
+
+
+@app.get("/api/orders")
+def my_orders(user: User = Depends(current_user)):
+    """팝업의 결제 내역. 최근 순으로 보여 준다."""
+    items = [{**_order_view(o), "order_name": f"크레딧 {o['credits']:,}개",
+              "approved_at": o["approved_at"].isoformat() if o.get("approved_at") else None,
+              "refund_amount": o.get("refund_amount"), "quote": q} for o, q in _refund_list(user.id)]
+    return list(reversed(items))
+
+
+@app.post("/api/orders/{order_id}/refund")
+def refund_order(order_id: str, user: User = Depends(current_user)):
+    """환불 조건과 금액은 서버가 계산한다. 토스 결제 취소 → 원장 - 줄(refund:주문번호, 유일) → 주문 환불됨."""
+    if not payments_enabled():
+        raise HTTPException(503, "결제가 아직 준비되지 않았습니다")
+    found = [(o, q) for o, q in _refund_list(user.id) if o["order_id"] == order_id]  # 내 주문만 찾는다
+    if not found:
+        return JSONResponse({"error": "order_not_found", "message": "주문을 찾을 수 없어요."}, status_code=404)
+    order, quote = found[0]
+    if order["status"] == "refunded":
+        return {"ok": True, "already": True, "refund_amount": order.get("refund_amount"),
+                "balance": store.credit_balance(user.id)}
+    if not quote["refundable"]:
+        return JSONResponse({"error": "not_refundable", "message": quote["reason"]}, status_code=400)
+
+    idempotency_key = f"refund-{order_id}"  # 같은 주문의 환불 요청은 몇 번을 보내도 같은 값
+    log("INFO", "결제 취소 요청", order_id=order_id, idempotency_key=idempotency_key,
+        full=quote["full"], amount=quote["amount"])
+    try:
+        canceled = payments.cancel(settings.toss_secret_key, order["payment_key"], "사용자 환불 요청",
+                                   None if quote["full"] else quote["amount"], idempotency_key)
+    except payments.TossError as error:
+        log("WARNING", "결제 취소 실패", order_id=order_id, code=error.code, status=error.status)
+        return JSONResponse({"error": "cancel_failed", "code": error.code, "message": error.message}, status_code=502)
+
+    last = (canceled.get("cancels") or [{}])[-1]
+    refunded_at = datetime.fromisoformat(last["canceledAt"]) if last.get("canceledAt") else datetime.now(timezone.utc)
+    refund_amount = last.get("cancelAmount", quote["amount"])
+    store.add_credit(user.id, -quote["remaining"], "결제 환불", f"refund:{order_id}")
+    store.mark_refunded(user.id, order_id, refund_amount, refunded_at)
+    log("INFO", "결제 환불, 크레딧 회수", amount=refund_amount, credits=quote["remaining"])
+    return {"ok": True, "already": False, "refund_amount": refund_amount, "credits": quote["remaining"],
+            "balance": store.credit_balance(user.id)}
 
 
 @app.get("/payments/success", response_class=HTMLResponse)

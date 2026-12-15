@@ -115,3 +115,36 @@ def test_payment_page_query_is_not_in_access_log():
     HidePaymentQuery().filter(record)
     assert "tgen_secret" not in record.getMessage()
     assert "/payments/success" in record.getMessage()
+
+
+def test_confirm_failure_gives_no_credits_and_retry_uses_same_key(uid, monkeypatch):
+    """승인 실패(카드사 거절)면 502, 크레딧 그대로, 주문은 대기. 다시 요청해도 멱등키는 같다."""
+    keys = []
+
+    def rejecting_confirm(secret_key, payment_key, order_id, amount, idempotency_key):
+        keys.append(idempotency_key)
+        raise payments.TossError(403, "REJECT_CARD_COMPANY", "결제 승인이 거절되었습니다")
+
+    monkeypatch.setattr(payments, "confirm", rejecting_confirm)
+    before = balance()
+    o = order()
+    body = {"paymentKey": "pk", "orderId": o["order_id"], "amount": 1000}
+    r = client.post("/api/payments/confirm", json=body)
+    assert r.status_code == 502 and r.json()["code"] == "REJECT_CARD_COMPANY"
+    assert balance() == before
+    assert store.get_order(uid, o["order_id"])["status"] == "pending"
+    client.post("/api/payments/confirm", json=body)
+    assert keys == [f"confirm-{o['order_id']}"] * 2
+
+
+def test_two_requests_both_reading_pending_give_credits_once(uid, toss, monkeypatch):
+    """거의 동시에 온 두 요청이 모두 '대기'를 읽어도, 크레딧은 한 번만 들어간다."""
+    before = balance()
+    o = order()
+    snapshot = dict(store.get_order(uid, o["order_id"]))
+    monkeypatch.setattr(store, "get_order", lambda user_id, order_id: dict(snapshot))  # 둘 다 대기 상태를 읽음
+    body = {"paymentKey": "pk", "orderId": o["order_id"], "amount": 1000}
+    client.post("/api/payments/confirm", json=body)
+    client.post("/api/payments/confirm", json=body)
+    assert len(toss) == 2 and toss[0]["idempotency_key"] == toss[1]["idempotency_key"]
+    assert balance() == before + 100

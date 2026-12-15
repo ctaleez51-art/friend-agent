@@ -68,6 +68,17 @@ jobs:
             ENV=${{ vars.ENV }}
           flags: --service-account=${{ vars.RUNTIME_SA }}
 
+      # 3. staging 이미지를 대기 주문 정리 작업(Cloud Run Job)에도 쓴다. 작업이 아직 없으면 건너뛴다
+      - name: 대기 주문 정리 작업 이미지 바꾸기 (staging)
+        if: github.ref_name != 'main'
+        run: |
+          JOB=friend-agent-reconcile-staging
+          if gcloud run jobs describe "$JOB" --region us-central1 --format "value(metadata.name)" >/dev/null 2>&1; then
+            gcloud run jobs update "$JOB" --region us-central1 --image "$IMAGE" --quiet
+          else
+            echo "작업 $JOB 이 아직 없어 건너뜀"
+          fi
+
       - name: 배포 결과
         run: |
           echo "배포된 주소 ${{ steps.deploy.outputs.url }}"
