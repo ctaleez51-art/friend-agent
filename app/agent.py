@@ -10,9 +10,9 @@
 
 결과는 이벤트(dict)로 하나씩 내보낸다. show_panel 이 꺼져 있으면(production) 개발용 이벤트는 아예 만들지 않는다.
 """
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
-from app import memory, when
+from app import memory, tracing, when
 from app.logs import log
 from app.persona import DEFAULT_CHARACTER, build_persona
 from app.router import choose
@@ -35,16 +35,36 @@ def system_prompt(character, now, location, memories, summary, tool_lines=(), cl
     return "\n\n".join(parts)
 
 
+def _forget_usage(llm):
+    # 단계마다 토큰 수를 새로 읽으려고 지난 호출의 값을 지운다(가짜 LLM 등 속성을 못 바꾸는 경우는 넘어간다)
+    try:
+        llm.last_usage = None
+    except AttributeError:
+        pass
+
+
 def run_turn(message, uid, llm, store, show_panel):
     settings = store.get_settings(uid)
-    character = store.get_character(uid) or DEFAULT_CHARACTER
     now = when.now_in(settings["timezone"])
+    # 트레이스 하나 = 메시지 한 턴. 세션은 사용자별 하루 단위로 묶는다(이 앱에는 대화방 구분이 없다).
+    trace = tracing.start_turn(uid, f"{uid}-{now:%Y-%m-%d}", message)
+    try:
+        yield from _run_turn(message, uid, llm, store, show_panel, settings, now, trace)
+    finally:
+        trace.end()
+
+
+def _run_turn(message, uid, llm, store, show_panel, settings, now, trace):
+    character = store.get_character(uid) or DEFAULT_CHARACTER
     memories, summary, recent = memory.build_context(store, uid)
     history = [{"role": m["role"], "content": m["content"]} for m in recent]
     store.add_message(uid, "user", message)
 
     # ① 위기 표현
-    if is_crisis(message):
+    step = tracing.begin(trace, "안전장치", {"message": message})
+    crisis = is_crisis(message)
+    tracing.finish(step, {"crisis": crisis})
+    if crisis:
         guards = ["위기 표현이 있어 캐릭터 설정과 상관없이 정해진 안전 응답을 보냈습니다."]
         if show_panel:
             yield {"type": "turn", "tools": [], "confidence": None, "reason": "", "decided_by": "rule",
@@ -52,11 +72,20 @@ def run_turn(message, uid, llm, store, show_panel):
         yield {"type": "delta", "text": CRISIS_REPLY}
         saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards})
         log("WARNING", "위기 표현 안전 응답")
+        trace.update(output={"reply": CRISIS_REPLY, "action": "safety"})
         yield {"type": "done", "message_id": saved["id"]}
         return
 
     # ② 도구 선택
-    choice = choose(message, history, now, settings["location"], llm)
+    _forget_usage(llm)
+    step = tracing.begin(trace, "도구 선택", {"message": message, "now": now.isoformat()},
+                         generation=getattr(llm, "can_reason", False))
+    choice = choose(message, history, now, settings["location"], llm, user_id=uid)
+    picked = {"tools": choice.tools, "confidence": choice.confidence, "reason": choice.reason,
+              "decided_by": choice.decided_by, "action": choice.action, "guards": choice.guards}
+    if choice.label in ("prod-a", "prod-b"):
+        trace.update(metadata={"ab_variant": choice.label[-1]})
+    tracing.finish(step, picked, llm=llm if choice.decided_by == "model" else None, prompt=choice.prompt)
     if show_panel:
         yield {"type": "turn", "tools": [{"name": t["name"], "label": TOOLS[t["name"]]["label"], "args": t["args"]}
                                          for t in choice.tools],
@@ -65,7 +94,12 @@ def run_turn(message, uid, llm, store, show_panel):
 
     # ③ 도구 실행
     ctx = Context(store, uid, settings["location"], settings["timezone"])
-    results = [run_tool(t["name"], t["args"], ctx) for t in choice.tools]
+    results = []
+    for t in choice.tools:
+        step = tracing.begin(trace, f"도구 실행: {t['name']}", {"name": t["name"], "args": t["args"]})
+        r = run_tool(t["name"], t["args"], ctx)
+        tracing.finish(step, {"ok": r.ok, "summary": r.summary})
+        results.append(r)
     for r in results:
         if show_panel:
             yield {"type": "tool", "name": r.name, "label": TOOLS[r.name]["label"], "ok": r.ok,
@@ -80,17 +114,30 @@ def run_turn(message, uid, llm, store, show_panel):
         yield {"type": "context", "memories": [m["text"] for m in memories],
                "summary": summary["text"] if summary else None, "recent_messages": len(history)}
     reply = ""
-    for chunk in llm.chat_stream([{"role": "system", "content": system}, *history, {"role": "user", "content": message}]):
+    prompt = [{"role": "system", "content": system}, *history, {"role": "user", "content": message}]
+    _forget_usage(llm)
+    step = tracing.begin(trace, "답 생성", prompt, generation=True)
+    first_token_at = None
+    for chunk in llm.chat_stream(prompt):
+        if first_token_at is None:
+            first_token_at = datetime.now(timezone.utc)  # 첫 글자가 나온 시각(Langfuse 가 첫 토큰까지 걸린 시간을 계산한다)
         reply += chunk
         yield {"type": "delta", "text": chunk}
+    tracing.finish(step, reply, llm=llm, first_token_at=first_token_at)
+    trace.update(output={"reply": reply})
     meta = {"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
             "action": choice.action, "guards": choice.guards}
     saved = store.add_message(uid, "assistant", reply, meta)
 
     # ⑤ 기억 정리
     yield {"type": "memory_start"}
+    _forget_usage(llm)
+    step = tracing.begin(trace, "기억 정리", {"message": message, "reply": reply},
+                         generation=getattr(llm, "can_reason", False))
     changes = memory.update_memories(store, uid, message, reply, now, llm)
-    memory.maybe_summarize(store, uid, llm)
+    summarized = memory.maybe_summarize(store, uid, llm)  # 요약도 같은 단계에서 한다. 토큰 수는 두 호출을 더한 값
+    tracing.finish(step, {**{k: [m["text"] for m in v] for k, v in changes.items()}, "summarized": summarized},
+                   llm=llm if getattr(llm, "can_reason", False) else None)
     yield {"type": "memory", "added": [m["text"] for m in changes["added"]],
            "updated": [m["text"] for m in changes["updated"]], "removed": [m["text"] for m in changes["removed"]]}
     yield {"type": "done", "message_id": saved["id"]}

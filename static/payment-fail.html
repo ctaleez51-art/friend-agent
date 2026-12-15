@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>결제 실패 · 하루친구</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<style>
+body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#f5f3ef;color:#22201d;font:15px/1.6 "Pretendard Variable",Pretendard,system-ui,sans-serif;padding:16px;box-sizing:border-box}
+.card{background:#fff;border-radius:20px;box-shadow:0 8px 24px rgba(30,25,20,.08);padding:28px;width:min(440px,100%);text-align:center}
+h1{font-size:20px;margin:0 0 8px}
+.err{color:#a8282c}
+.mute{color:#8f887d;font-size:13px}
+a.btn{display:inline-block;margin-top:18px;background:#f7585c;color:#fff;text-decoration:none;border-radius:10px;padding:10px 16px;font-weight:700}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>결제가 끝나지 않았어요</h1>
+  <div class="err" id="msg"></div>
+  <div class="mute" id="code"></div>
+  <div class="mute">돈은 빠져나가지 않았고, 크레딧도 바뀌지 않았어요.</div>
+  <a class="btn" href="/">대화로 돌아가기</a>
+</div>
+<script type="module">
+// 실패 페이지는 토스페이먼츠가 준 오류를 보여 준다. 승인 API는 부르지 않는다.
+// 주소에 orderId 가 있으면 서버에 알리고, 서버는 그 주문이 대기 상태일 때만 실패로 바꾼다(완료된 주문은 그대로).
+const q = new URLSearchParams(location.search);
+document.querySelector("#msg").textContent = q.get("message") || "결제를 진행하지 못했어요.";
+document.querySelector("#code").textContent = q.get("code") ? `오류 코드: ${q.get("code")}` : "";
+
+const orderId = q.get("orderId");
+if (orderId) {
+  try {
+    const cfg = await (await fetch("/api/config")).json();
+    let token = null;
+    if (cfg.auth === "supabase") {
+      const {createClient} = await import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm");
+      const {data: {session}} = await createClient(cfg.supabase_url, cfg.supabase_publishable_key).auth.getSession();
+      token = session?.access_token || null;
+    }
+    await fetch(`/api/orders/${encodeURIComponent(orderId)}/fail`, {method: "POST", headers: token ? {Authorization: `Bearer ${token}`} : {}});
+  } catch (err) { console.error(err); }
+}
+</script>
+</body>
+</html>

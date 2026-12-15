@@ -133,6 +133,50 @@ class SupabaseStore:
                             user_id=f"eq.{uid}", status="eq.pending", due_at=f"lte.{iso(now)}")
         return [self._reminder(r) for r in rows]
 
+    # 크레딧 원장 (테이블과 함수는 supabase/migrations/0002_credits.sql)
+    def _rpc(self, name, **args):
+        r = self.http.post(f"/rpc/{name}", json=args)
+        r.raise_for_status()
+        return r.json()
+
+    def credit_balance(self, uid):
+        return int(self._rpc("credit_balance", p_user_id=uid))
+
+    def add_credit(self, uid, delta, reason, ref):
+        """원장에 한 줄 쌓는다. 같은 ref 가 이미 있으면 쌓지 않고 False 를 돌려준다(ref 는 유일)."""
+        r = self.http.post("/credit_ledger", json={"user_id": uid, "delta": delta, "reason": reason, "ref": ref},
+                           params={"on_conflict": "ref"},
+                           headers={"Prefer": "return=representation,resolution=ignore-duplicates"})
+        r.raise_for_status()
+        return bool(r.json())
+
+    def spend_credit(self, uid, ref, reason="메시지"):
+        """잔액 확인과 -1 기록을 데이터베이스 함수 하나로 한다. 남은 잔액, 모자라면 -1 을 돌려준다."""
+        return int(self._rpc("spend_credit", p_user_id=uid, p_ref=ref, p_reason=reason))
+
+    def credit_history(self, uid, limit=10):
+        rows = self._get("credit_ledger", user_id=f"eq.{uid}", select="delta,reason,created_at", order="id.desc", limit=limit)
+        return [{"delta": r["delta"], "reason": r["reason"], "created_at": parse_time(r["created_at"])} for r in rows]
+
+    # 결제 주문 (테이블은 supabase/migrations/0003_orders.sql)
+    def _order(self, row):
+        return {**row, "approved_at": parse_time(row.get("approved_at")), "created_at": parse_time(row["created_at"])}
+
+    def add_order(self, uid, order_id, product_id, amount, credits):
+        return self._order(self._insert("orders", {"user_id": uid, "order_id": order_id, "product_id": product_id,
+                                                   "amount": amount, "credits": credits}))
+
+    def get_order(self, uid, order_id):
+        rows = self._get("orders", user_id=f"eq.{uid}", order_id=f"eq.{order_id}")
+        return self._order(rows[0]) if rows else None
+
+    def finish_order(self, uid, order_id, status, payment_key=None, approved_at=None):
+        """status 가 pending 인 행만 바꾸는 조건부 업데이트. 바꿨으면 True. 완료·실패한 주문은 그대로 둔다."""
+        values = {"status": status, "payment_key": payment_key, "approved_at": iso(approved_at) if approved_at else None}
+        rows = self._update("orders", values, user_id=f"eq.{uid}", order_id=f"eq.{order_id}", status="eq.pending")
+        return bool(rows)
+
     def delete_all(self, uid):
+        # 크레딧 원장(credit_ledger)과 결제 주문(orders)은 지우지 않는다. 지우면 가입 무료 크레딧을 다시 받을 수 있다.
         for table in ("messages", "summaries", "memories", "reminders", "characters", "user_settings"):
             self._delete(table, user_id=f"eq.{uid}")
