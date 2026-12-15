@@ -47,7 +47,69 @@ def args_match(expected, actual):
     return wrong
 
 
+def covers_next_holiday(args, next_holiday):
+    """get_holidays 의 조회 기간에 다음 공휴일이 들어가는가. 인자가 비면 도구가 오늘부터 1년을 조회하므로 들어간다."""
+    start, end = str(args.get("from") or "")[:10], str(args.get("to") or "")[:10]
+    if not start and not end:
+        return True
+    return (not start or start <= next_holiday) and (not end or next_holiday <= end)
+
+
+def run_langfuse_experiment(label, run_name):
+    """tool-selection 데이터셋으로 router 프롬프트 라벨을 실험한다(Langfuse 실험으로 기록)."""
+    from langfuse import Evaluation, Langfuse
+
+    from app.router import load_router
+
+    llm = make_llm(load_settings())
+    lf = Langfuse()
+    dataset = lf.get_dataset("tool-selection")
+    system, prompt = load_router(label)
+
+    def task(*, item, **kwargs):
+        choice = model_choose(item.input["message"], item.input["history"], NOW, LOCATION, llm, label)
+        return {"tools": choice.tools, "confidence": choice.confidence, "reason": choice.reason}
+
+    def tools_and_args(*, input, output, expected_output, **kwargs):
+        picked = {t["name"] for t in output["tools"]}
+        required, optional = set(expected_output["tools"]), set(expected_output["optional_tools"])
+        ok = required <= picked <= required | optional
+        wrong = []
+        if ok:
+            got = {t["name"]: t["args"] for t in output["tools"]}
+            for name, expected in expected_output["args"].items():
+                wrong += args_match(expected, got.get(name, {}))
+        return Evaluation(name="tool_args", value=bool(ok and not wrong),
+                          comment="; ".join(wrong) if wrong else (None if ok else f"결과 {sorted(picked) or '도구 없음'}"))
+
+    def next_holiday(*, input, output, expected_output, **kwargs):
+        if "next_holiday" not in expected_output:
+            return []
+        args = next((t["args"] for t in output["tools"] if t["name"] == "get_holidays"), None)
+        ok = args is not None and covers_next_holiday(args, expected_output["next_holiday"])
+        return Evaluation(name="next_holiday", value=ok, comment=f"조회 인자 {args}")
+
+    result = dataset.run_experiment(name=f"router-{label}", run_name=run_name, task=task,
+                                    evaluators=[tools_and_args, next_holiday], max_concurrency=8,
+                                    metadata={"prompt": "router", "label": label,
+                                              "version": str(prompt.version if prompt else "code")})
+    lf.flush()
+    scores = [e for r in result.item_results for e in r.evaluations if e.name == "tool_args"]
+    passed = sum(1 for e in scores if e.value)
+    fails = sorted(r.item.metadata["id"] for r in result.item_results
+                   for e in r.evaluations if e.name == "tool_args" and not e.value)
+    nh = [e.value for r in result.item_results for e in r.evaluations if e.name == "next_holiday"]
+    print(f"[{run_name}] router {label}(v{prompt.version if prompt else 'code'}) 도구와 인자 정답 {passed}/{len(scores)}, "
+          f"next_holiday {nh}, 틀린 항목 {fails}")
+    return passed, len(scores), fails, nh
+
+
 def main():
+    if "--label" in sys.argv:
+        label = sys.argv[sys.argv.index("--label") + 1]
+        run = sys.argv[sys.argv.index("--run") + 1] if "--run" in sys.argv else label
+        run_langfuse_experiment(label, run)
+        return
     use_rule = "--rule" in sys.argv
     llm = None if use_rule else make_llm(load_settings())
     if llm is not None and not llm.can_reason:

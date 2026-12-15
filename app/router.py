@@ -14,6 +14,7 @@ from app.tools import CITIES, TOOLS
 
 CONFIDENCE_THRESHOLD = 0.6
 MAX_TOOLS = 2
+AB_SPLIT = 50  # AB_TEST=on 일 때 사용자 해시가 이 값보다 작으면 prod-a, 아니면 prod-b
 
 KEYWORDS = {
     "get_weather": ["날씨", "비 와", "비와", "비 올", "비올", "우산", "더워", "추워", "덥", "춥", "기온", "눈 와", "눈 올", "뭐 입", "쌀쌀", "따뜻"],
@@ -27,11 +28,47 @@ LIST_PATTERN = re.compile(r"(약속|알림|리마인드).*(뭐|목록|있어|있
 
 
 def router_prompt():
-    tools = "\n".join(f"- {name}: {t['desc']}. 인자 {t['args']}" for name, t in TOOLS.items())
+    return router_template().replace("{{tools}}", tools_text())
+
+
+def router_label(user_id=None):
+    """가져올 Langfuse 프롬프트 라벨. ENV=production 이면 production, 그 밖에는 staging.
+    AB_TEST=on 이면 사용자 ID 해시(0~99)로 prod-a / prod-b 를 고른다(같은 사용자는 늘 같은 그룹)."""
+    import hashlib
+    import os
+
+    if os.environ.get("AB_TEST", "off").strip().lower() == "on" and user_id is not None:
+        bucket = int(hashlib.sha256(str(user_id).encode()).hexdigest(), 16) % 100
+        return "prod-a" if bucket < AB_SPLIT else "prod-b"
+    return "production" if os.environ.get("ENV", "local").strip() == "production" else "staging"
+
+
+def load_router(label):
+    """Langfuse 의 'router' 프롬프트를 라벨로 가져온다. 키가 없거나 가져오지 못하면 코드의 기본 문장을 쓴다.
+    돌려주는 값: (채운 지시문, 프롬프트 객체 또는 None)"""
+    from app import tracing
+
+    lf = tracing.client()
+    if lf is not None:
+        for want in (label, "production") if label in ("prod-a", "prod-b") else (label,):
+            try:
+                prompt = lf.get_prompt("router", label=want, cache_ttl_seconds=60, max_retries=0, fetch_timeout_seconds=3)
+                return prompt.compile(tools=tools_text()), prompt
+            except Exception as error:
+                log("WARNING", "Langfuse 프롬프트를 가져오지 못함", label=want, error=type(error).__name__)
+    return router_prompt(), None
+
+
+def tools_text():
+    return "\n".join(f"- {name}: {t['desc']}. 인자 {t['args']}" for name, t in TOOLS.items())
+
+
+def router_template():
+    """코드에 남겨 두는 기본 지시문(Langfuse 프롬프트 'router' 버전 1과 같은 문장). 도구 목록은 {{tools}} 변수."""
     return "\n".join([
         "너는 AI 친구 서비스에서 사용자 메시지에 답하기 전에 필요한 도구를 고르는 선택기다.",
         "쓸 수 있는 도구:",
-        tools,
+        "{{tools}}",
         "",
         "규칙:",
         "- 도구가 필요 없는 일상 대화면 tools 를 빈 배열로 둔다. 대부분의 메시지는 여기에 해당한다.",
@@ -56,6 +93,10 @@ class ToolChoice:
     reason: str
     decided_by: str                      # model, rule
     action: str = "answer"               # answer, clarify
+    prompt: object = None                # 쓴 Langfuse 프롬프트(트레이스에 버전을 남긴다)
+    label: str = ""                      # 가져온 라벨(staging, production, prod-a, prod-b)
+    prompt: object = None                # 쓴 Langfuse 프롬프트(트레이스에 버전을 남긴다)
+    label: str = ""                      # 가져온 라벨(staging, production, prod-a, prod-b)
     guards: list = field(default_factory=list)
 
 
@@ -112,17 +153,19 @@ def rule_choose(message, now, location):
 
 # ── 모델 ────────────────────────────────────────────────────────────
 
-def model_choose(message, history, now, location, llm):
+def model_choose(message, history, now, location, llm, label=None):
     recent = "\n".join(f"{m['role']}: {m['content']}" for m in history[-4:]) or "(없음)"
     user = (f"[지금] {now.isoformat()} ({when.WEEKDAYS[now.weekday()]}요일)\n[달력]\n{when.calendar_hint(now)}\n"
             f"[사용자 지역] {location}\n[최근 대화]\n{recent}\n\n[메시지]\n{message}")
-    data = llm.complete_json(router_prompt(), user)
+    system, prompt = load_router(label or router_label())
+    data = llm.complete_json(system, user)
     tools = []
     for t in data.get("tools") or []:
         if isinstance(t, dict) and t.get("name") in TOOLS:
             tools.append({"name": t["name"], "args": t.get("args") if isinstance(t.get("args"), dict) else {}})
     confidence = max(0.0, min(1.0, float(data.get("confidence", 0))))
-    result = ToolChoice(tools[:MAX_TOOLS], confidence, str(data.get("reason", "")), "model")
+    result = ToolChoice(tools[:MAX_TOOLS], confidence, str(data.get("reason", "")), "model",
+                        prompt=prompt, label=label or router_label())
 
     # 안전장치: 지난 연도로 적힌 날짜는 올해로 고친다
     for t in result.tools:
@@ -134,10 +177,10 @@ def model_choose(message, history, now, location, llm):
     return result
 
 
-def choose(message, history, now, location, llm):
+def choose(message, history, now, location, llm, user_id=None):
     if getattr(llm, "can_reason", False):
         try:
-            result = model_choose(message, history, now, location, llm)
+            result = model_choose(message, history, now, location, llm, router_label(user_id))
         except Exception as error:  # 모델 응답이 형식에 맞지 않으면 규칙으로 대신한다
             log("WARNING", "모델 도구 선택 실패, 키워드 규칙으로 대신함", error=type(error).__name__)
             result = rule_choose(message, now, location)

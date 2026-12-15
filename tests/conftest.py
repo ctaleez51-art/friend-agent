@@ -4,5 +4,11 @@
 """
 import os
 
-os.environ.update({"LLM_PROVIDER": "fake", "LLM_API_KEY": "", "STORAGE": "memory", "AUTH": "none"})
+os.environ.update({"LLM_PROVIDER": "fake", "LLM_API_KEY": "", "STORAGE": "memory", "AUTH": "none",
+                   "OCR_ENABLED": "false"})  # 내 PC .env 에 OCR 을 켜 두어도 테스트는 기본값(꺼짐)으로 돈다
 os.environ.setdefault("ENV", "test")
+# 기존 테스트는 같은 사용자로 /api/chat 을 여러 번 부른다. 서비스의 무료 크레딧 개수와 상관없이 통과하도록 넉넉히 준다.
+os.environ["FREE_CREDITS"] = "1000"
+# 결제 테스트는 토스페이먼츠 승인 API를 부르지 않고 가짜로 바꿔 끼운다. 키는 결제를 켜기 위한 자리표시 값이다.
+os.environ["TOSS_CLIENT_KEY"] = "test_gck_placeholder"
+os.environ["TOSS_SECRET_KEY"] = "test_gsk_placeholder"

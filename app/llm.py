@@ -17,6 +17,17 @@ class OpenAICompatibleLLM:
 
         self.client = OpenAI(api_key=api_key, base_url=base_url, timeout=60)
         self.model = model
+        self.last_usage = None  # 마지막 호출의 토큰 수. 트레이스(app/tracing.py)에 남긴다
+
+    def _keep_usage(self, usage):
+        if usage:
+            self._add_usage(usage.prompt_tokens, usage.completion_tokens)
+
+    def _add_usage(self, used_in, used_out):
+        # 한 단계에서 여러 번 부르면 더한다. 단계가 시작될 때 agent 가 last_usage 를 비운다
+        before = self.last_usage or {"input": 0, "output": 0, "total": 0}
+        self.last_usage = {"input": before["input"] + used_in, "output": before["output"] + used_out,
+                           "total": before["total"] + used_in + used_out}
 
     def complete_json(self, system, user):
         """도구 선택처럼 정해진 형식의 답이 필요할 때. JSON 하나를 받아 dict로 돌려준다."""
@@ -25,16 +36,20 @@ class OpenAICompatibleLLM:
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             response_format={"type": "json_object"},
         )
+        self._keep_usage(getattr(response, "usage", None))
         return json.loads(response.choices[0].message.content)
 
     def complete_text(self, messages):
         response = self.client.chat.completions.create(model=self.model, messages=messages)
+        self._keep_usage(getattr(response, "usage", None))
         return response.choices[0].message.content.strip()
 
     def chat_stream(self, messages):
         """답을 만들어지는 대로 조금씩 돌려준다(스트리밍)."""
-        response = self.client.chat.completions.create(model=self.model, messages=messages, stream=True)
+        response = self.client.chat.completions.create(model=self.model, messages=messages, stream=True,
+                                                       stream_options={"include_usage": True})
         for event in response:
+            self._keep_usage(getattr(event, "usage", None))
             if event.choices and event.choices[0].delta.content:
                 yield event.choices[0].delta.content
 
@@ -54,6 +69,11 @@ class ClaudeLLM:
 
         self.client = anthropic.Anthropic(api_key=api_key, timeout=60)
         self.model = model
+        self.last_usage = None  # 마지막 호출의 토큰 수. 트레이스(app/tracing.py)에 남긴다
+
+    def _keep_usage(self, usage):
+        if usage and hasattr(usage, "input_tokens"):
+            OpenAICompatibleLLM._add_usage(self, usage.input_tokens, usage.output_tokens)
 
     @staticmethod
     def to_claude(messages):
@@ -80,6 +100,7 @@ class ClaudeLLM:
                     output_config=self.OUTPUT_CONFIG, betas=self.BETAS, fallbacks="default")
 
     def _text(self, response):
+        self._keep_usage(getattr(response, "usage", None))
         if response.stop_reason == "refusal":
             return self.REFUSAL_NOTICE
         return "".join(block.text for block in response.content if block.type == "text").strip()
@@ -88,6 +109,7 @@ class ClaudeLLM:
         """정해진 형식의 답이 필요할 때. 답에서 JSON 객체 하나를 찾아 dict로 돌려준다."""
         system = system + "\n\n반드시 JSON 객체 하나만 출력한다. 설명이나 코드 블록 표시는 붙이지 않는다."
         response = self.client.beta.messages.create(**self._request(system, [{"role": "user", "content": user}]))
+        self._keep_usage(getattr(response, "usage", None))
         if response.stop_reason == "refusal":
             raise ValueError("Claude가 요청을 거절했습니다.")
         return parse_json_object(self._text(response))
@@ -104,7 +126,9 @@ class ClaudeLLM:
             for text in stream.text_stream:
                 sent = True
                 yield text
-            if stream.get_final_message().stop_reason == "refusal" and not sent:
+            final = stream.get_final_message()
+            self._keep_usage(getattr(final, "usage", None))
+            if final.stop_reason == "refusal" and not sent:
                 yield self.REFUSAL_NOTICE
 
 

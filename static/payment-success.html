@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>결제 확인 · 하루친구</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<style>
+body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#f5f3ef;color:#22201d;font:15px/1.6 "Pretendard Variable",Pretendard,system-ui,sans-serif;padding:16px;box-sizing:border-box}
+.card{background:#fff;border-radius:20px;box-shadow:0 8px 24px rgba(30,25,20,.08);padding:28px;width:min(440px,100%);text-align:center}
+h1{font-size:20px;margin:0 0 8px}
+.big{font-size:30px;font-weight:800;margin:6px 0}
+.mute{color:#8f887d;font-size:13.5px}
+.err{color:#a8282c}
+a.btn{display:inline-block;margin-top:18px;background:#f7585c;color:#fff;text-decoration:none;border-radius:10px;padding:10px 16px;font-weight:700}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="title">결제를 확인하는 중이에요…</h1>
+  <div id="body" class="mute">잠시만 기다려 주세요. 창을 닫지 마세요.</div>
+  <a class="btn" href="/" id="back" hidden>대화로 돌아가기</a>
+</div>
+<script type="module">
+// 성공 페이지는 주소로 받은 값을 서버로 보내기만 한다. 크레딧을 직접 늘리지 않는다.
+// 서버(/api/payments/confirm)가 내 주문인지, 대기 상태인지, 금액이 같은지 확인한 뒤 토스페이먼츠 승인을 부른다.
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const q = new URLSearchParams(location.search);
+
+async function getToken(cfg) {
+  if (cfg.auth !== "supabase") return null;
+  const {createClient} = await import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/+esm");
+  const sb = createClient(cfg.supabase_url, cfg.supabase_publishable_key);
+  const {data: {session}} = await sb.auth.getSession();
+  return session?.access_token || null;
+}
+
+(async () => {
+  try {
+    const cfg = await (await fetch("/api/config")).json();
+    const token = await getToken(cfg);
+    const r = await fetch("/api/payments/confirm", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", ...(token ? {Authorization: `Bearer ${token}`} : {})},
+      body: JSON.stringify({paymentKey: q.get("paymentKey"), orderId: q.get("orderId"), amount: Number(q.get("amount"))}),
+    });
+    const data = await r.json();
+    if (r.ok && data.ok) {
+      $("#title").textContent = "충전했어요";
+      $("#body").innerHTML = `<div class="big">+${data.order.credits.toLocaleString()} 크레딧</div>
+        <div>남은 크레딧 ${data.balance.toLocaleString()}개</div>
+        <div class="mute">${data.order.amount.toLocaleString()}원 결제${data.already ? " · 이미 처리된 결제예요" : ""}</div>`;
+    } else {
+      $("#title").textContent = "충전하지 못했어요";
+      $("#body").innerHTML = `<div class="err">${esc(data.message || data.detail || "결제를 확인하지 못했어요.")}</div>
+        <div class="mute">크레딧은 바뀌지 않았어요.</div>`;
+    }
+  } catch (err) {
+    console.error(err);
+    $("#title").textContent = "결제 결과를 확인하지 못했어요";
+    $("#body").innerHTML = `<div class="err">잠시 뒤 이 페이지를 새로고침해 주세요.</div>`;
+  }
+  $("#back").hidden = false;
+})();
+</script>
+</body>
+</html>
