@@ -396,7 +396,11 @@ async def read_photo(photo: UploadFile, user: User = Depends(current_user)):
     if not settings.ocr_enabled:
         raise HTTPException(404, "사진 글자 읽기가 꺼져 있습니다")
     try:
-        return {"text": ocr.read_text(await photo.read())}
+        data = await photo.read()
+        # OpenAI 키가 있으면 사진을 받는 AI 모델로 읽고, 아니면 서버의 tesseract 로 읽는다
+        if settings.provider == "openai":
+            return {"text": ocr.read_text_with_model(data, settings.api_key)}
+        return {"text": ocr.read_text(data)}
     except ocr.OcrError as error:
         raise HTTPException(500, str(error)) from error
 

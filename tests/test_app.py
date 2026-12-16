@@ -48,3 +48,32 @@ def test_due_reminder_is_delivered_only_once():
 def test_ocr_is_off_by_default():
     r = client.post("/api/ocr", files={"photo": ("a.png", b"x", "image/png")})
     assert r.status_code == 404
+
+
+def test_ocr_model_reads_photo_and_keeps_lines(monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    import openai
+    from PIL import Image
+
+    from app import ocr
+
+    sent = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        def create(self, model, messages):
+            sent["model"] = model
+            sent["url"] = messages[0]["content"][1]["image_url"]["url"]
+            reply = SimpleNamespace(content=" 12월 19일 오후 3시 \n\n치과 ")
+            return SimpleNamespace(choices=[SimpleNamespace(message=reply)])
+
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    buf = io.BytesIO()
+    Image.new("RGB", (10, 10), "white").save(buf, format="PNG")
+    assert ocr.read_text_with_model(buf.getvalue(), "test-key") == "12월 19일 오후 3시\n치과"
+    assert sent["model"] == ocr.VISION_MODEL
+    assert sent["url"].startswith("data:image/png;base64,")
