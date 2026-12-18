@@ -101,3 +101,22 @@ def test_feedback_score_goes_to_the_answer_trace(monkeypatch):
     client.post("/api/feedback", json={"message_id": saved["id"], "value": "down"})
     client.post("/api/report", json={"message_id": saved["id"], "reason": "틀린 날짜"})
     assert sent == [("abc123", "user-feedback", 1), ("abc123", "user-feedback", 0), ("abc123", "report", 1)]
+
+
+def test_changing_feedback_replaces_the_same_score(monkeypatch):
+    # 별로예요를 눌렀다가 좋아요로 바꾸면 점수가 하나 더 생기지 않고 같은 점수 번호로 다시 보낸다
+    from app import tracing
+
+    class FakeLangfuse:
+        def __init__(self):
+            self.sent = []
+
+        def create_score(self, **fields):
+            self.sent.append(fields)
+
+    fake = FakeLangfuse()
+    monkeypatch.setattr(tracing, "client", lambda: fake)
+    tracing.score("abc123", "user-feedback", 0)
+    tracing.score("abc123", "user-feedback", 1)
+    assert [s["score_id"] for s in fake.sent] == ["abc123-user-feedback", "abc123-user-feedback"]
+    assert [s["value"] for s in fake.sent] == [0, 1]
