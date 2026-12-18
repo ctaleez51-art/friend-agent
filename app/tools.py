@@ -168,6 +168,8 @@ def get_holidays(args, ctx):
 
 # ── 약속 도구 ──────────────────────────────────────────────────────
 
+DEDUPE_REMINDERS = True  # 같은 약속을 다시 저장하지 않는 안전장치. 평가 스크립트가 고치기 전 동작을 재현할 때만 끈다
+
 def create_reminder(args, ctx):
     now = when.now_in(ctx.timezone)
     text = str(args.get("text") or "").strip()[:100]
@@ -176,8 +178,18 @@ def create_reminder(args, ctx):
     due, error = when.check_due(args.get("due_at"), now)
     if error:
         return ToolResult("create_reminder", False, f"약속을 저장하지 않았습니다: {error}")
-    reminder = ctx.store.add_reminder(ctx.user_id, text, due)
     local = due.astimezone(now.tzinfo)
+    # 안전장치: 내용과 시각이 같은 약속이 이미 있으면 다시 저장하지 않는다.
+    # 도구 선택 모델이 최근 대화에 남은 앞 턴의 약속 부탁을 이번 메시지의 부탁처럼 다시 고르는 경우가 있다(15노드 로그).
+    if DEDUPE_REMINDERS:
+        same = next((r for r in ctx.store.list_reminders(ctx.user_id, status="pending")
+                     if r["text"] == text and r["due_at"] == due), None)
+        if same:
+            log("INFO", "같은 약속이 이미 있어 다시 저장하지 않음")
+            return ToolResult("create_reminder", True,
+                              f"이미 저장된 약속이라 다시 저장하지 않았습니다: {when.label(local)}에 '{text}'.",
+                              {"id": same["id"], "text": text, "due_at": local.isoformat(), "duplicate": True})
+    reminder = ctx.store.add_reminder(ctx.user_id, text, due)
     return ToolResult("create_reminder", True, f"약속을 저장했습니다: {when.label(local)}에 '{text}'.",
                       {"id": reminder["id"], "text": text, "due_at": local.isoformat()})
 

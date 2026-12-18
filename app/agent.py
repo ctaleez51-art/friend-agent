@@ -110,7 +110,8 @@ def _run_turn(message, uid, llm, store, show_panel, settings, now, trace):
         if show_panel:
             yield {"type": "tool", "name": r.name, "label": TOOLS[r.name]["label"], "ok": r.ok,
                    "summary": r.summary, "data": r.data}
-        if r.ok and r.name in ("create_reminder", "cancel_reminder"):
+        # 이미 있어서 다시 저장하지 않은 약속은 화면에 '저장했다'고 알리지 않는다
+        if r.ok and r.name in ("create_reminder", "cancel_reminder") and not r.data.get("duplicate"):
             yield {"type": "reminder", "action": r.name, "summary": r.summary}
 
     # ④ 답 생성
