@@ -117,11 +117,16 @@ def finish(obs, output=None, llm=None, prompt=None, first_token_at=None):
 
 
 def score(trace_id, name, value, comment=None):
-    """사용자 반응을 트레이스의 점수로 보낸다. 키가 없거나 트레이스 ID 가 없으면 건너뛰고 False 를 돌려준다."""
+    """사용자 반응을 트레이스의 점수로 보낸다. 키가 없거나 트레이스 ID 가 없으면 건너뛰고 False 를 돌려준다.
+
+    점수 번호를 '트레이스 ID-점수 이름' 으로 고정한다. 같은 답에 다시 보내면 점수가 하나 더 생기지 않고 기존 점수가 바뀐다
+    (좋아요를 눌렀다가 별로예요로 바꾸는 경우).
+    """
     lf = client()
     if lf is None or not trace_id:
         return False
-    lf.create_score(trace_id=trace_id, name=name, value=value, data_type="BOOLEAN", comment=comment or None)
+    lf.create_score(score_id=f"{trace_id}-{name}", trace_id=trace_id, name=name, value=value, data_type="BOOLEAN",
+                    comment=comment or None)
     return True
 
 
