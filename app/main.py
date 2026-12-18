@@ -15,6 +15,7 @@ import logging
 import os
 import time
 import uuid
+from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -85,6 +86,11 @@ class SettingsRequest(BaseModel):
 class ReportRequest(BaseModel):
     message_id: int
     reason: str = ""
+
+
+class FeedbackRequest(BaseModel):
+    message_id: int
+    value: Literal["up", "down"]  # up = 좋아요, down = 별로예요
 
 
 class OrderRequest(BaseModel):
@@ -405,10 +411,30 @@ async def read_photo(photo: UploadFile, user: User = Depends(current_user)):
         raise HTTPException(500, str(error)) from error
 
 
+def _my_answer(uid, message_id):
+    """반응을 남길 답 메시지. 로그인한 사용자의 최근 답이 아니면 404 (남의 메시지에 점수를 매길 수 없다)."""
+    for m in store.recent_messages(uid, 50):
+        if m["id"] == message_id and m["role"] == "assistant":
+            return m
+    raise HTTPException(404, "메시지를 찾을 수 없습니다")
+
+
+@app.post("/api/feedback")
+def feedback(req: FeedbackRequest, user: User = Depends(current_user)):
+    # 좋아요 1, 별로예요 0 을 그 답의 트레이스에 user-feedback 점수로 붙인다. Langfuse 키가 없으면 건너뛴다.
+    answer = _my_answer(user.id, req.message_id)
+    scored = tracing.score(answer["meta"].get("trace_id"), "user-feedback", 1 if req.value == "up" else 0)
+    tracing.flush()  # 응답을 돌려주기 전에 보낸다(Cloud Run 은 응답 뒤 CPU 를 거의 주지 않는다)
+    log("INFO", "답변 반응", message_id=req.message_id, value=req.value, scored=scored)
+    return {"ok": True}
+
+
 @app.post("/api/report")
 def report(req: ReportRequest, user: User = Depends(current_user)):
-    # 지금은 로그로만 남긴다. 관측 도구를 붙이면 그 도구의 점수로 보낸다.
-    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason))
+    answer = _my_answer(user.id, req.message_id)
+    scored = tracing.score(answer["meta"].get("trace_id"), "report", 1, comment=req.reason[:500])
+    tracing.flush()
+    log("WARNING", "부적절한 답변 신고", message_id=req.message_id, reason_length=len(req.reason), scored=scored)
     return {"ok": True}
 
 

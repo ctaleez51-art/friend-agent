@@ -43,6 +43,11 @@ def _forget_usage(llm):
         pass
 
 
+def _with_trace(meta, trace):
+    # 답 메시지에 트레이스 ID 를 함께 저장한다. 사용자가 좋아요·별로예요·신고를 누르면 이 값으로 점수를 붙인다.
+    return {**meta, "trace_id": trace.trace_id} if trace.trace_id else meta
+
+
 def run_turn(message, uid, llm, store, show_panel):
     settings = store.get_settings(uid)
     now = when.now_in(settings["timezone"])
@@ -70,7 +75,8 @@ def _run_turn(message, uid, llm, store, show_panel, settings, now, trace):
             yield {"type": "turn", "tools": [], "confidence": None, "reason": "", "decided_by": "rule",
                    "action": "safety", "guards": guards}
         yield {"type": "delta", "text": CRISIS_REPLY}
-        saved = store.add_message(uid, "assistant", CRISIS_REPLY, {"action": "safety", "guards": guards})
+        saved = store.add_message(uid, "assistant", CRISIS_REPLY,
+                                  _with_trace({"action": "safety", "guards": guards}, trace))
         log("WARNING", "위기 표현 안전 응답")
         trace.update(output={"reply": CRISIS_REPLY, "action": "safety"})
         yield {"type": "done", "message_id": saved["id"]}
@@ -127,7 +133,7 @@ def _run_turn(message, uid, llm, store, show_panel, settings, now, trace):
     trace.update(output={"reply": reply})
     meta = {"tools": [t["name"] for t in choice.tools], "confidence": choice.confidence,
             "action": choice.action, "guards": choice.guards}
-    saved = store.add_message(uid, "assistant", reply, meta)
+    saved = store.add_message(uid, "assistant", reply, _with_trace(meta, trace))
 
     # ⑤ 기억 정리
     yield {"type": "memory_start"}
