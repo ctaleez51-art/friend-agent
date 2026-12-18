@@ -77,3 +77,27 @@ def test_ocr_model_reads_photo_and_keeps_lines(monkeypatch):
     assert ocr.read_text_with_model(buf.getvalue(), "test-key") == "12월 19일 오후 3시\n치과"
     assert sent["model"] == ocr.VISION_MODEL
     assert sent["url"].startswith("data:image/png;base64,")
+
+
+def test_feedback_on_my_answer_is_accepted():
+    events = chat("안녕")
+    message_id = next(e["message_id"] for e in events if e["type"] == "done")
+    assert client.post("/api/feedback", json={"message_id": message_id, "value": "down"}).json() == {"ok": True}
+    assert client.post("/api/report", json={"message_id": message_id, "reason": "시험"}).json() == {"ok": True}
+
+
+def test_feedback_on_unknown_message_is_rejected():
+    # 내 답이 아닌 메시지 번호(없는 번호, 내가 보낸 메시지)에는 반응을 남길 수 없다
+    assert client.post("/api/feedback", json={"message_id": 999999, "value": "up"}).status_code == 404
+    assert client.post("/api/feedback", json={"message_id": 1, "value": "별로"}).status_code == 422
+
+
+def test_feedback_score_goes_to_the_answer_trace(monkeypatch):
+    from app import tracing
+    sent = []
+    monkeypatch.setattr(tracing, "score", lambda trace_id, name, value, comment=None: sent.append((trace_id, name, value)) or True)
+    saved = store.add_message(client.get("/api/me").json()["id"], "assistant", "답", {"trace_id": "abc123"})
+    client.post("/api/feedback", json={"message_id": saved["id"], "value": "up"})
+    client.post("/api/feedback", json={"message_id": saved["id"], "value": "down"})
+    client.post("/api/report", json={"message_id": saved["id"], "reason": "틀린 날짜"})
+    assert sent == [("abc123", "user-feedback", 1), ("abc123", "user-feedback", 0), ("abc123", "report", 1)]
