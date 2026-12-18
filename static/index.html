@@ -450,15 +450,20 @@ function addRow(role, text, opts = {}) {
   return {row, bubble: row.querySelector(".bubble"), under};
 }
 function bindReport(row, id) {
-  // 좋아요·별로예요: 누르면 그 답의 트레이스에 점수로 남는다. 한 번 누르면 둘 다 잠근다.
+  // 좋아요·별로예요: 누르면 그 답의 트레이스에 점수로 남는다. 다른 쪽을 다시 누르면 그 답의 점수가 바뀐다.
   if (!row.querySelector(".fb")) {
     for (const [value, icon, title] of [["up", "👍", "좋아요"], ["down", "👎", "별로예요"]]) {
       const fb = document.createElement("button");
       fb.className = "fb"; fb.textContent = icon; fb.title = title; fb.setAttribute("aria-label", title);
       fb.onclick = async () => {
-        row.querySelectorAll(".fb").forEach(b => b.disabled = true);
-        try { await api("/api/feedback", {method: "POST", body: JSON.stringify({message_id: id, value})}); fb.classList.add("on"); }
-        catch { row.querySelectorAll(".fb").forEach(b => b.disabled = false); }
+        if (fb.classList.contains("on")) return;
+        const all = row.querySelectorAll(".fb");
+        all.forEach(b => b.disabled = true);  // 보내는 동안만 잠근다
+        try {
+          await api("/api/feedback", {method: "POST", body: JSON.stringify({message_id: id, value})});
+          all.forEach(b => b.classList.toggle("on", b === fb));
+        } catch {}
+        all.forEach(b => b.disabled = false);
       };
       row.appendChild(fb);
     }
