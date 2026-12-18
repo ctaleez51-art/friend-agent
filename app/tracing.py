@@ -36,6 +36,8 @@ def client():
 class _Nothing:
     """키가 없을 때 쓰는 빈 관찰 단위. 무엇을 불러도 아무 일도 하지 않는다."""
 
+    trace_id = None
+
     def start(self, *args, **kwargs):
         return self
 
@@ -55,6 +57,11 @@ class Observation:
     def __init__(self, raw, attrs):
         self.raw = raw
         self.attrs = attrs
+
+    @property
+    def trace_id(self):
+        """이 턴의 트레이스 ID. 답 메시지에 함께 저장해 두었다가 사용자 반응(점수)을 붙일 때 쓴다."""
+        return self.raw.trace_id
 
     def start(self, name, as_type="span", **fields):
         from langfuse import propagate_attributes
@@ -80,7 +87,10 @@ def start_turn(user_id, session_id, message):
         return NOTHING
     from langfuse import propagate_attributes
 
-    attrs = {"user_id": str(user_id)[:200], "session_id": str(session_id)[:200], "trace_name": "chat-turn"}
+    # version 은 Cloud Run 이 넣어 주는 리비전 이름이다. 배포 앞뒤의 트레이스를 버전으로 나눠 비교할 때 쓴다.
+    attrs = {"user_id": str(user_id)[:200], "session_id": str(session_id)[:200], "trace_name": "chat-turn",
+             "version": os.environ.get("K_REVISION", "local")[:200],
+             "metadata": {"commit": os.environ.get("COMMIT_SHA", "local").strip()[:200]}}
     with propagate_attributes(**attrs):
         root = lf.start_observation(name="chat-turn", as_type="span", input={"message": message})
     return Observation(root, attrs)
@@ -104,6 +114,15 @@ def finish(obs, output=None, llm=None, prompt=None, first_token_at=None):
     if first_token_at is not None:
         fields["completion_start_time"] = first_token_at
     return obs.end(**fields)
+
+
+def score(trace_id, name, value, comment=None):
+    """사용자 반응을 트레이스의 점수로 보낸다. 키가 없거나 트레이스 ID 가 없으면 건너뛰고 False 를 돌려준다."""
+    lf = client()
+    if lf is None or not trace_id:
+        return False
+    lf.create_score(trace_id=trace_id, name=name, value=value, data_type="BOOLEAN", comment=comment or None)
+    return True
 
 
 def flush():
